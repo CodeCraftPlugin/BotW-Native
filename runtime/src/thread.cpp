@@ -506,9 +506,25 @@ std::string main_frame_waits() {
     g_frame_waits.clear();
     return s.empty() ? "none" : s;
 }
+#if defined(_WIN32)
+void sample_host_handle(void* h, const char* label);
+// Guest threads: pthread_gethandle returns null for them, so sample through the Win32 handle run_thread
+// duplicated. dup_guest_handle copies it under g_klock so a thread exiting meanwhile cannot close it under us.
+static HANDLE dup_guest_handle(GuestThread* t) {
+    HANDLE out = nullptr;
+    if (t->win_handle)
+        DuplicateHandle(GetCurrentProcess(), (HANDLE)t->win_handle, GetCurrentProcess(), &out, 0, FALSE,
+                        DUPLICATE_SAME_ACCESS);
+    return out;
+}
+
+#endif
 // Stall probe (window.cpp, while a game frame is overdue): what the main thread is doing, with its host stack.
 void log_main_state(const char* label) {
     pthread_t th{};
+#if defined(_WIN32)
+    HANDLE hmain = nullptr;
+#endif
     char what[160] = "not found";
     {
         std::lock_guard<std::mutex> l(g_klock);
@@ -518,11 +534,22 @@ void log_main_state(const char* label) {
             if (k) snprintf(what, sizeof what, "waiting: %s %08x (lr %08x)", k, (uint32_t)t->wait_obj, (uint32_t)t->wait_lr);
             else snprintf(what, sizeof what, "running (lr %08x)", t->ctx.lr);
             th = t->host_tid;
+#if defined(_WIN32)
+            hmain = dup_guest_handle(t);
+#endif
             break;
         }
     }
     LOG("%s: main %s", label, what);
+#if defined(_WIN32)
+    (void)th;
+    if (hmain) {
+        sample_host_handle(hmain, "main");
+        CloseHandle(hmain);
+    } else LOG("  main (no win handle)");
+#else
     if (th) sample_host(th, "main");
+#endif
 }
 std::string main_wait_report() {
     std::lock_guard<std::mutex> l(g_wait_stats_lock);
@@ -689,6 +716,11 @@ void sample_host(pthread_t th, const char* label) {
         LOG("  %s (no host thread handle)", label ? label : "?");
         return;
     }
+    sample_host_handle(h, label);
+}
+
+void sample_host_handle(void* hv, const char* label) {
+    HANDLE h = (HANDLE)hv;
     if (GetThreadId(h) == GetCurrentThreadId()) {
         host_stack_log(label, nullptr);
         return;
@@ -714,6 +746,9 @@ void sample_host(pthread_t th, const char* label) {
 
 void dump(bool stacks) {
     std::vector<std::pair<pthread_t, std::string>> running;
+#if defined(_WIN32)
+    std::vector<std::pair<HANDLE, std::string>> running_h;
+#endif
     {
         std::lock_guard<std::mutex> l(g_klock);
         int suspended = 0;
@@ -728,14 +763,27 @@ void dump(bool stacks) {
                        t->wait_obj, t->wait_lr);
             else {
                 LOG("thread %-32s %08x entry %08x core %d: running (lr %08x)", t->name.c_str(), os, t->entry, t->core, t->ctx.lr);
+#if defined(_WIN32)
+                if (HANDLE h = dup_guest_handle(t)) running_h.emplace_back(h, t->name);
+#endif
                 if (t->host_tid) running.emplace_back(t->host_tid, t->name);
             }
         }
         LOG("%d threads created but never started", suspended);
     }
-    if (!stacks) return;
 #if defined(_WIN32)
-    for (auto& [th, name] : running) sample_host(th, name.c_str());
+    if (!stacks) {
+        for (auto& [h, name] : running_h) CloseHandle(h);
+        return;
+    }
+#else
+    if (!stacks) return;
+#endif
+#if defined(_WIN32)
+    for (auto& [h, name] : running_h) {
+        sample_host_handle(h, name.c_str());
+        CloseHandle(h);
+    }
 #else
     install_stack_signal();
     for (auto& [th, name] : running) {
