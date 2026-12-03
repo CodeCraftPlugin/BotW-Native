@@ -1,0 +1,170 @@
+# Builds the Windows package with MSYS2 UCRT64 and publishes it as an alpha pre-release.
+#
+# Start it either way:
+#   - push a tag:            git tag v0.2.0-alpha.1 && git push origin v0.2.0-alpha.1
+#   - Actions > Alpha release > Run workflow, and type the version
+#
+# generated/ comes from the game executable and is never in the repo, so CI cannot build a
+# playable BotWRecomp.exe. The zip holds the launchers, the runtime DLLs and the source;
+# the launcher recompiles and builds the game on the player's PC from their own dump.
+name: Alpha release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 0.2.0-alpha.1 (-alpha is added if missing)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alpha-release-${{ inputs.version || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      # A pushed tag is used as it is. A typed version gets "v" and "-alpha" added.
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            version="${INPUT_VERSION#v}"
+            case "$version" in
+              *-alpha*) ;;
+              *) version="$version-alpha" ;;
+            esac
+            tag="v$version"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$tag' is not a version like v1.2.3 or v1.2.3-alpha.1"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] &&
+             git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::Tag $tag already exists. Pick a new version."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-glm
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-fmt
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-glslang
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBOTW_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install into the package folder
+        run: cmake --install build --prefix dist/BotW-Native --strip
+
+      # The launcher needs CMakeLists.txt and tools/ beside it to build the game. The
+      # BotWRecomp.exe built here only links the guest stub, so it is removed: left in
+      # place, the launcher would treat it as an already built game.
+      - name: Add source, remove the stub game program
+        shell: bash
+        run: |
+          git archive --format=tar -o dist/source.tar HEAD
+          tar -xf dist/source.tar -C dist/BotW-Native      - name: Check the package
+        shell: bash
+        run: |
+          cd dist/BotW-Native
+          missing=0
+          for f in BotWLauncher.exe Bo
+          tWLauncherClassic.exe BotW-Native-Setup.exe SDL3.dll \
+                   gamecontrollerdb.txt resources/pcedition/External_00.bffnt \
+                   CMakeLists.txt tools/recompile.py LICENSE; do
+            if [ ! -f "$f" ]; then
+              echo "::error::missing from package: $f"
+              missing=1
+            fi
+          done
+          test "$missing" -eq 0
+          ls -l
+
+      - name: Zip
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          cd dist
+          cmake -E tar cf "BotW-Native-$TAG-windows-x64.zip" --format=zip -- BotW-Native
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-package
+
+      - name: Publish alpha pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          cat > notes.md <<'EOF'
+          **Alpha build.** Expect bugs, and back up your saves.
+
+          1. Extract the zip to a folder you can write to (not Program Files).
+          2. Run `BotWLauncher.exe` and follow the setup. It installs the MSYS2 UCRT64 build
+             tools and compiles the game on your PC, which takes a while.
+
+          You need your own legally obtained Breath of the Wild (Wii U, v208) game folder.
+          No game files, keys, or recompiled game code are included.
+          EOF
+          gh release create "$TAG" ./*.zip \
+            --target "$GITHUB_SHA" \
+            --title "BotW-Native $TAG (alpha)" \
+            --notes-file notes.md \
+            --generate-notes \
+            --prerelease
