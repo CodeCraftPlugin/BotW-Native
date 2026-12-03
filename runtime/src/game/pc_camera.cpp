@@ -54,6 +54,9 @@ void note_camera() { g_cam_seen_ms = now_ms(); }
 
 bool pce_gameplay_camera() { return now_ms() - g_cam_seen_ms.load() < 150; }
 
+// TEMPORARY (freeze_probe.cpp): the last camera with mouse support that updated.
+std::atomic<const char*> g_pce_camera_name{"none"};
+
 // paraglider: the per-frame update of the player's glide state (Zelda-on-PC PCE_GlideTick, 0x02CB7004 "mr r30,r3")
 std::atomic<int64_t> g_glide_ms{-1000000};
 bool pce_gliding() { return now_ms() - g_glide_ms.load() < 70; }
@@ -144,6 +147,7 @@ void log_camera(const char* name) {
 // buttons stay inert.
 void feed(const char* name, bool zoomed, bool gameplay = true) {
     if (g_cam_log) log_camera(name);
+    g_pce_camera_name.store(name, std::memory_order_relaxed);
     if (gameplay) note_camera();
     if (pccontrols::tilt_active()) {  // Motion Control: the mouse tilts the GamePad (pc_controls takes it)
         g_pending_yaw = g_pending_pitch = 0;
